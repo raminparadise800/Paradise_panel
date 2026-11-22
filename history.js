@@ -64,6 +64,11 @@ function renderTable(data) {
         const weightDisplay = inv.totalWeight ? `${inv.totalWeight}` : '0';
         const sellerName = inv.salespersonName || '-'; 
 
+        // نشان اختصاصی برای سفارش‌های ورودی از سایت عمده
+        const webBadge = inv.fromWebsite
+            ? `<br><span style="display:inline-block; margin-top:4px; background:#e8f8f5; color:#16a085; border:1px solid #1abc9c; font-size:11px; padding:2px 6px; border-radius:4px; font-weight:bold;">🌐 سفارش سایت</span>`
+            : '';
+
         let statusOptions = '';
         labels.forEach(lbl => {
             statusOptions += `<option value="${lbl}" ${inv.status === lbl ? 'selected' : ''}>${lbl}</option>`;
@@ -77,7 +82,7 @@ function renderTable(data) {
         sourceOptions += `<option value="add_new" style="background:#f1f2f6; font-weight:bold; color:#2980b9;">➕ منبع جدید...</option>`;
 
         tr.innerHTML = `
-            <td style="font-weight: bold; color: #2980b9;">${inv.invoiceNumber || '-'}</td>
+            <td style="font-weight: bold; color: #2980b9;">${inv.invoiceNumber || '-'}${webBadge}</td>
             <td>${dateStr}</td>
             <td><strong>${inv.customerName || 'Unknown'}</strong><br><span style="font-size:12px; color:#7f8c8d;">${inv.customerPhone}</span></td>
             <td>${inv.customerCountry || '-'}</td>
@@ -183,7 +188,7 @@ function applyFilters() {
         const matchInvNo = (inv.invoiceNumber || "").toLowerCase().includes(searchTerm);
         const matchSeller = (inv.salespersonName || "").toLowerCase().includes(searchTerm);
         const matchSearch = matchName || matchPhone || matchInvNo || matchSeller;
-        const matchType = selectedType === "all" || inv.invoiceType === selectedType;
+        const matchType = selectedType === "all" || (selectedType === "website" ? inv.fromWebsite === true : inv.invoiceType === selectedType);
         return matchSearch && matchType;
     });
     renderTable(filteredData);
