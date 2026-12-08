@@ -15,6 +15,8 @@ let currentTrendView = 'monthly';
 // ذخیره وضعیت انتخابگرهای داشبورد کلان برای جلوگیری از ریست شدن هنگام تغییر تاریخ
 let currentCountryFilter = 'total';
 let currentSourceFilter = 'total';
+let currentSourceCountry = 'all';
+let selectedSourceDetail = null;
 
 let exchangeRates = null;
 const currencyCodes = { "€": "EUR", "£": "GBP", "$": "USD", "₺": "TRY" };
@@ -48,6 +50,14 @@ function getEffectiveDate(inv) {
 function getEffectiveMillis(inv) {
     const d = getEffectiveDate(inv);
     return d ? d.getTime() : 0;
+}
+
+function escapeHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&')
+        .replace(/</g, '<')
+        .replace(/>/g, '>')
+        .replace(/"/g, '"');
 }
 
 onAuthStateChanged(auth, (user) => {
@@ -249,12 +259,10 @@ function updateDashboard() {
     let countrySalesRetail = {};
     let countrySalesWholesale = {};
     let countrySalesTotal = {};
-    
-    let sourceSalesRetail = {};
-    let sourceSalesWholesale = {};
-    let sourceSalesTotal = {};
 
-    // ذخیره همزمان فروش، سود خالص و تعداد خرید برای هر کشور و منبع بازاریابی
+    const calculatedFinalInvoices = [];
+
+    // ذخیره همزمان فروش، سود خالص و تعداد خرید برای هر کشور
     const addData = (obj, key, amount, profit) => {
         if(!obj[key]) obj[key] = { vol: 0, prof: 0, count: 0 };
         obj[key].vol += amount;
@@ -265,25 +273,23 @@ function updateDashboard() {
     filteredFinalInvoices.forEach(inv => {
         if (!inv.isProfitCalculated) return;
 
+        calculatedFinalInvoices.push(inv);
+
         const grandTotalEUR = convertToEuro(inv.grandTotal, inv.currency);
         const netProfitEUR = convertToEuro(inv.netProfit || 0, inv.currency);
         const country = inv.customerCountry || 'نامشخص';
-        const source = inv.leadSource || 'ثبت نشده';
 
         if (inv.invoiceType === 'retail') {
             retVol += grandTotalEUR;
             retProf += netProfitEUR;
             addData(countrySalesRetail, country, grandTotalEUR, netProfitEUR);
-            addData(sourceSalesRetail, source, grandTotalEUR, netProfitEUR);
         } else {
             whoVol += grandTotalEUR;
             whoProf += netProfitEUR;
             addData(countrySalesWholesale, country, grandTotalEUR, netProfitEUR);
-            addData(sourceSalesWholesale, source, grandTotalEUR, netProfitEUR);
         }
         
         addData(countrySalesTotal, country, grandTotalEUR, netProfitEUR);
-        addData(sourceSalesTotal, source, grandTotalEUR, netProfitEUR);
     });
 
     document.getElementById('dash-retail-vol').textContent = `${retVol.toFixed(2)} €`;
@@ -403,12 +409,267 @@ function updateDashboard() {
         container.querySelectorAll(`input[name="${filterName}"]`).forEach(radio => {
             radio.addEventListener('change', (e) => {
                 if(filterName === 'country-filter') currentCountryFilter = e.target.value;
-                if(filterName === 'source-filter') currentSourceFilter = e.target.value;
                 updateContent(e.target.value);
             });
         });
 
         updateContent(currentFilter);
+    };
+
+    // 🔥 بخش توسعه‌یافته «عملکرد منابع بازاریابی (Lead Sources)» با فیلتر کشور، میانگین سود و مشاهده جزئیات خریدها 🔥
+    const renderSourcesPanel = (container) => {
+        container.style.cssText = 'width:100%; margin-bottom:20px;';
+
+        // استخراج لیست تمام کشورهای موجود در داده‌های ثبت‌شده
+        const countrySet = new Set();
+        allInvoicesRaw.forEach(inv => {
+            if (inv.status === 'نهایی' && inv.isProfitCalculated) {
+                countrySet.add(inv.customerCountry || 'نامشخص');
+            }
+        });
+        const sortedCountries = Array.from(countrySet).sort((a, b) => {
+            if (a === 'نامشخص') return 1;
+            if (b === 'نامشخص') return -1;
+            return a.localeCompare(b);
+        });
+
+        // اگر کشور انتخاب‌شده قبلی در لیست نبود، ریست شود به همه کشورها
+        if (currentSourceCountry !== 'all' && !countrySet.has(currentSourceCountry)) {
+            currentSourceCountry = 'all';
+        }
+
+        let countryOptionsHtml = `<option value="all" ${currentSourceCountry === 'all' ? 'selected' : ''}>🌍 همه کشورها</option>`;
+        sortedCountries.forEach(c => {
+            countryOptionsHtml += `<option value="${escapeHtml(c)}" ${currentSourceCountry === c ? 'selected' : ''}>${escapeHtml(c)}</option>`;
+        });
+
+        container.innerHTML = `
+            <div style="background:#fff; padding:20px; border-radius:12px; border:1px solid #eee; box-shadow:0 4px 10px rgba(0,0,0,0.03);">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px; border-bottom:1px solid #eee; padding-bottom:15px; flex-wrap:wrap; gap:10px;">
+                    <div>
+                        <h4 style="color:#2c3e50; margin:0; font-weight:bold; font-size:15px;">🎯 عملکرد منابع بازاریابی (Lead Sources)</h4>
+                        <span style="font-size:11px; color:#7f8c8d; display:block; margin-top:4px;">برای مشاهده جزئیات خریدهای هر منبع، روی آن کلیک کنید</span>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                        <select id="source-country-select" style="padding:7px 12px; border-radius:8px; border:1px solid #ddd; background:#f8f9fa; font-family:inherit; font-size:13px; font-weight:bold; color:#2c3e50; cursor:pointer; outline:none;">
+                            ${countryOptionsHtml}
+                        </select>
+                        <div style="display:flex; gap:15px; background:#f8f9fa; padding:8px 15px; border-radius:8px; border:1px solid #ddd;">
+                            <label style="cursor:pointer; display:flex; align-items:center; gap:5px; font-size:13px; font-weight:bold; color:#16a085;">
+                                <input type="radio" name="source-filter" value="total" ${currentSourceFilter === 'total' ? 'checked' : ''}> 📊 مجموع
+                            </label>
+                            <label style="cursor:pointer; display:flex; align-items:center; gap:5px; font-size:13px; font-weight:bold; color:#2980b9;">
+                                <input type="radio" name="source-filter" value="retail" ${currentSourceFilter === 'retail' ? 'checked' : ''}> 🛍️ تک‌فروشی
+                            </label>
+                            <label style="cursor:pointer; display:flex; align-items:center; gap:5px; font-size:13px; font-weight:bold; color:#8e44ad;">
+                                <input type="radio" name="source-filter" value="wholesale" ${currentSourceFilter === 'wholesale' ? 'checked' : ''}> 📦 عمده‌فروشی
+                            </label>
+                        </div>
+                    </div>
+                </div>
+                <div class="source-filter-content" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px;"></div>
+                <div id="source-details-drawer" style="display:none; margin-top:20px; border-top:2px dashed #e0e0e0; padding-top:16px;"></div>
+            </div>
+        `;
+
+        const contentDiv = container.querySelector('.source-filter-content');
+        const detailsDrawer = container.querySelector('#source-details-drawer');
+
+        const renderSourceDetails = (sourceName, sourceData, accentColor) => {
+            if (!sourceName || !sourceData || !sourceData.invoices || sourceData.invoices.length === 0) {
+                detailsDrawer.style.display = 'none';
+                detailsDrawer.innerHTML = '';
+                return;
+            }
+
+            const sortedInvs = [...sourceData.invoices].sort((a, b) => getEffectiveMillis(b) - getEffectiveMillis(a));
+            const avgProf = sourceData.count > 0 ? (sourceData.prof / sourceData.count) : 0;
+            const countryLabel = currentSourceCountry === 'all' ? 'همه کشورها' : currentSourceCountry;
+            const typeLabel = currentSourceFilter === 'total' ? 'مجموع' : (currentSourceFilter === 'retail' ? 'تک‌فروشی' : 'عمده‌فروشی');
+
+            let rowsHtml = '';
+            sortedInvs.forEach(inv => {
+                const effDate = getEffectiveDate(inv);
+                const dateStr = effDate ? effDate.toLocaleDateString('en-GB') : '-';
+                const saleEUR = convertToEuro(inv.grandTotal, inv.currency);
+                const profEUR = convertToEuro(inv.netProfit || 0, inv.currency);
+                const isRetail = inv.invoiceType === 'retail';
+                const origHint = inv.currency && inv.currency !== '€'
+                    ? `<br><span style="font-size:10px; color:#95a5a6;">(${Number(inv.grandTotal || 0).toFixed(2)} ${escapeHtml(inv.currency)})</span>`
+                    : '';
+
+                rowsHtml += `
+                    <tr style="border-bottom:1px solid #f0f0f0;">
+                        <td style="padding:8px 6px; font-weight:bold; color:#2c3e50; white-space:nowrap;">
+                            ${escapeHtml(inv.invoiceNumber || '-')}
+                            <span style="display:inline-block; font-size:10px; padding:1px 5px; border-radius:4px; margin-right:4px; background:${isRetail ? '#ebf5fb' : '#f5eef8'}; color:${isRetail ? '#2980b9' : '#8e44ad'};">${isRetail ? 'تک' : 'عمده'}</span>
+                        </td>
+                        <td style="padding:8px 6px; color:#555; font-size:12px; white-space:nowrap;">${dateStr}</td>
+                        <td style="padding:8px 6px; font-size:12px;">
+                            <strong>${escapeHtml(inv.customerName || 'Unknown')}</strong>
+                            ${currentSourceCountry === 'all' ? `<span style="color:#7f8c8d; font-size:11px;"> (${escapeHtml(inv.customerCountry || 'نامشخص')})</span>` : ''}
+                            ${inv.salespersonName ? `<br><span style="font-size:11px; color:#8e44ad;">فروشنده: ${escapeHtml(inv.salespersonName)}</span>` : ''}
+                        </td>
+                        <td style="padding:8px 6px; font-weight:bold; color:#2980b9; white-space:nowrap;">${saleEUR.toFixed(2)} €${origHint}</td>
+                        <td style="padding:8px 6px; font-weight:bold; color:${profEUR < 0 ? '#e74c3c' : '#27ae60'}; white-space:nowrap;">${profEUR.toFixed(2)} €</td>
+                    </tr>
+                `;
+            });
+
+            detailsDrawer.style.display = 'block';
+            detailsDrawer.innerHTML = `
+                <div style="background:#f8f9fa; border:1px solid #e1e8ed; border-right:4px solid ${accentColor}; border-radius:8px; padding:14px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+                        <div>
+                            <strong style="color:#2c3e50; font-size:14px;">📋 جزئیات خریدهای منبع «${escapeHtml(sourceName)}»</strong>
+                            <span style="font-size:12px; color:#7f8c8d; margin-right:8px;">(${escapeHtml(countryLabel)} | ${typeLabel})</span>
+                            <div style="font-size:12px; color:#34495e; margin-top:4px;">
+                                تعداد: <strong>${sourceData.count} خرید</strong> | مجموع فروش: <strong style="color:${accentColor};">${sourceData.vol.toFixed(2)} €</strong> | مجموع سود: <strong style="color:#27ae60;">${sourceData.prof.toFixed(2)} €</strong> | میانگین سود: <strong style="color:#1e8449;">${avgProf.toFixed(2)} €</strong>
+                            </div>
+                        </div>
+                        <button id="close-source-details-btn" style="background:#e74c3c; color:#fff; border:none; padding:5px 12px; border-radius:6px; cursor:pointer; font-size:12px; font-family:inherit; font-weight:bold;">✖ بستن</button>
+                    </div>
+                    <div style="overflow-x:auto; background:#fff; border-radius:6px; border:1px solid #eee;">
+                        <table style="width:100%; border-collapse:collapse; text-align:right; font-size:13px;">
+                            <thead>
+                                <tr style="background:#ecf0f1; color:#2c3e50;">
+                                    <th style="padding:9px 6px;">شماره فاکتور</th>
+                                    <th style="padding:9px 6px;">تاریخ</th>
+                                    <th style="padding:9px 6px;">مشتری / فروشنده</th>
+                                    <th style="padding:9px 6px;">مبلغ فروش</th>
+                                    <th style="padding:9px 6px;">سود خالص</th>
+                                </tr>
+                            </thead>
+                            <tbody>${rowsHtml}</tbody>
+                        </table>
+                    </div>
+                </div>
+            `;
+
+            const closeBtn = detailsDrawer.querySelector('#close-source-details-btn');
+            if (closeBtn) {
+                closeBtn.addEventListener('click', () => {
+                    selectedSourceDetail = null;
+                    updateSourcesContent();
+                });
+            }
+        };
+
+        const updateSourcesContent = () => {
+            let color = '#16a085';
+            if (currentSourceFilter === 'retail') color = '#2980b9';
+            else if (currentSourceFilter === 'wholesale') color = '#8e44ad';
+
+            const sourceMap = {};
+            let totalVol = 0;
+            let totalProf = 0;
+
+            calculatedFinalInvoices.forEach(inv => {
+                // اعمال هم‌زمان فیلتر نوع فاکتور (مجموع / تک / عمده)
+                if (currentSourceFilter === 'retail' && inv.invoiceType !== 'retail') return;
+                if (currentSourceFilter === 'wholesale' && inv.invoiceType === 'retail') return;
+
+                // اعمال هم‌زمان فیلتر کشور
+                const invCountry = inv.customerCountry || 'نامشخص';
+                if (currentSourceCountry !== 'all' && invCountry !== currentSourceCountry) return;
+
+                const source = inv.leadSource || 'ثبت نشده';
+                const saleEUR = convertToEuro(inv.grandTotal, inv.currency);
+                const profEUR = convertToEuro(inv.netProfit || 0, inv.currency);
+
+                if (!sourceMap[source]) {
+                    sourceMap[source] = { vol: 0, prof: 0, count: 0, invoices: [] };
+                }
+                sourceMap[source].vol += saleEUR;
+                sourceMap[source].prof += profEUR;
+                sourceMap[source].count += 1;
+                sourceMap[source].invoices.push(inv);
+
+                totalVol += saleEUR;
+                totalProf += profEUR;
+            });
+
+            const sorted = Object.entries(sourceMap).sort((a, b) => b[1].vol - a[1].vol);
+
+            contentDiv.innerHTML = '';
+            if (sorted.length === 0) {
+                contentDiv.innerHTML = `<p style="font-size:13px; color:#777; width:100%; grid-column: 1 / -1; text-align:center;">داده‌ای برای فیلتر انتخاب‌شده در این بازه زمانی ثبت نشده است.</p>`;
+                selectedSourceDetail = null;
+                renderSourceDetails(null, null, color);
+                return;
+            }
+
+            // اگر منبع بازشده در فیلتر جدید دیگر وجود نداشت، جزئیات بسته شود
+            if (selectedSourceDetail && !sourceMap[selectedSourceDetail]) {
+                selectedSourceDetail = null;
+            }
+
+            sorted.forEach(([itemName, itemData], idx) => {
+                const itemVol = itemData.vol;
+                const itemProf = itemData.prof || 0;
+                const itemCount = itemData.count;
+                const avgProf = itemCount > 0 ? (itemProf / itemCount) : 0;
+                const perc = totalVol > 0 ? ((itemVol / totalVol) * 100).toFixed(1) : 0;
+                const profPerc = totalProf > 0 ? ((itemProf / totalProf) * 100).toFixed(1) : 0;
+                const isSelected = selectedSourceDetail === itemName;
+
+                const card = document.createElement('div');
+                card.style.cssText = `padding:10px 12px; border-radius:8px; cursor:pointer; transition:all 0.2s ease; border:1px solid ${isSelected ? color : '#f0f0f0'}; background:${isSelected ? '#f8fffe' : '#fcfcfc'}; box-shadow:${isSelected ? '0 2px 8px rgba(0,0,0,0.08)' : 'none'};`;
+                card.title = 'برای مشاهده جزئیات خریدها کلیک کنید';
+
+                card.innerHTML = `
+                    <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; font-size:14px; margin-bottom:8px;">
+                        <div>
+                            <span style="display:block; margin-bottom:5px;">${idx + 1}. <strong>${escapeHtml(itemName)}</strong> <span style="font-size:11px; color:${isSelected ? color : '#95a5a6'};">${isSelected ? '▴' : '▾'}</span></span>
+                            <div style="display:flex; flex-wrap:wrap; gap:4px;">
+                                <span style="font-size:11px; color:#34495e; background:#f1f2f6; padding:2px 6px; border-radius:4px; font-weight:bold; border:1px solid #e0e0e0;">تعداد: ${itemCount} خرید</span>
+                                <span style="font-size:11px; color:#1e8449; background:#eafaf1; padding:2px 6px; border-radius:4px; font-weight:bold; border:1px solid #d4efdf;">میانگین سود: ${avgProf.toFixed(2)} €</span>
+                            </div>
+                        </div>
+                        <div style="text-align:left; flex-shrink:0;">
+                            <span style="color:${color}; font-weight:bold; display:block; margin-bottom:3px; font-size:13px;">فروش: ${perc}% <span style="font-size:11px; color:#7f8c8d; font-weight:normal;">(${itemVol.toFixed(2)} €)</span></span>
+                            <span style="color:#27ae60; font-weight:bold; display:block; font-size:12px;">سود: ${profPerc}% <span style="font-size:11px; color:#7f8c8d; font-weight:normal;">(${itemProf.toFixed(2)} €)</span></span>
+                        </div>
+                    </div>
+                    <div style="width:100%; background:#f1f2f6; height:8px; border-radius:4px; overflow:hidden;">
+                        <div style="width:${perc}%; background:${color}; height:100%; border-radius:4px; transition: width 0.5s ease;"></div>
+                    </div>
+                `;
+
+                card.addEventListener('click', () => {
+                    selectedSourceDetail = (selectedSourceDetail === itemName) ? null : itemName;
+                    updateSourcesContent();
+                    if (selectedSourceDetail && detailsDrawer) {
+                        detailsDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                    }
+                });
+
+                contentDiv.appendChild(card);
+            });
+
+            if (selectedSourceDetail && sourceMap[selectedSourceDetail]) {
+                renderSourceDetails(selectedSourceDetail, sourceMap[selectedSourceDetail], color);
+            } else {
+                renderSourceDetails(null, null, color);
+            }
+        };
+
+        const countrySelectEl = container.querySelector('#source-country-select');
+        if (countrySelectEl) {
+            countrySelectEl.addEventListener('change', (e) => {
+                currentSourceCountry = e.target.value;
+                updateSourcesContent();
+            });
+        }
+
+        container.querySelectorAll('input[name="source-filter"]').forEach(radio => {
+            radio.addEventListener('change', (e) => {
+                currentSourceFilter = e.target.value;
+                updateSourcesContent();
+            });
+        });
+
+        updateSourcesContent();
     };
 
     const tcDiv = document.getElementById('top-countries');
@@ -424,7 +685,7 @@ function updateDashboard() {
     }
     
     if (sourcesDiv) {
-        renderTogglePanel(sourcesDiv, 'عملکرد منابع بازاریابی (Lead Sources)', '🎯', 'source-filter', currentSourceFilter, sourceSalesRetail, sourceSalesWholesale, sourceSalesTotal);
+        renderSourcesPanel(sourcesDiv);
     }
 
     drawTrendChart();
