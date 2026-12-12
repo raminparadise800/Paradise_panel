@@ -17,6 +17,14 @@ const labels = ["ثبت اولیه", "نهایی", "کنسل شده"];
 // منابع پیش‌فرض بازاریابی
 const baseLeadSources = ["اینستاگرام", "گوگل", "تلگرام", "تیک‌تاک", "یوتیوب", "قدیمی", "معرفی"];
 
+function escapeHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&')
+        .replace(/</g, '<')
+        .replace(/>/g, '>')
+        .replace(/"/g, '"');
+}
+
 // فرمت دقیق زمان به وقت استاندارد ترکیه (+03:00) مستقل از تایم‌زون دستگاه
 function formatTurkeyDateTime(ms = Date.now()) {
     const trDate = new Date(Number(ms) + 3 * 60 * 60 * 1000);
@@ -128,7 +136,7 @@ function renderTable(data) {
         sourceOptions += `<option value="add_new" style="background:#f1f2f6; font-weight:bold; color:#2980b9;">➕ منبع جدید...</option>`;
 
         tr.innerHTML = `
-            <td style="font-weight: bold; color: #2980b9;">${inv.invoiceNumber || '-'}${inv.order_id ? `<div style="font-size:10px; color:#7f8c8d; font-weight:normal;">${inv.order_id}</div>` : ''}${webBadge}${gadsSourceBadge}${gadsExportBadge}</td>
+            <td style="font-weight: bold; color: #2980b9;">${inv.invoiceNumber || '-'}${inv.order_id ? `<div style="font-size:10px; color:#7f8c8d; font-weight:normal;">${escapeHtml(inv.order_id)}</div>` : ''}${webBadge}${gadsSourceBadge}${gadsExportBadge}</td>
             <td>${dateStr}</td>
             <td><strong>${inv.customerName || 'Unknown'}</strong><br><span style="font-size:12px; color:#7f8c8d;">${inv.customerPhone}</span></td>
             <td>${inv.customerCountry || '-'}</td>
@@ -140,7 +148,7 @@ function renderTable(data) {
                 </select>
             </td>
             <td>
-                <select class="status-select ${inv.status === 'نهایی' ? 'status-نهایی' : ''}" data-id="${inv.id}" data-col="${inv.collectionName}" title="${inv.paid_at ? 'زمان پرداخت: ' + inv.paid_at : ''}">
+                <select class="status-select ${inv.status === 'نهایی' ? 'status-نهایی' : ''}" data-id="${inv.id}" data-col="${inv.collectionName}" title="${inv.paid_at ? 'زمان پرداخت: ' + escapeHtml(inv.paid_at) : ''}">
                     ${statusOptions}
                 </select>
                 <div style="margin-top:4px;">
