@@ -654,6 +654,7 @@ function updateDashboard() {
     const renderSourcesPanel = (container) => {
         container.style.cssText = 'width:100%; margin-bottom:20px;';
 
+        // استخراج لیست تمام کشورهای موجود در داده‌های ثبت‌شده
         const countrySet = new Set();
         allInvoicesRaw.forEach(inv => {
             if (inv.status === 'نهایی' && inv.isProfitCalculated) {
@@ -666,6 +667,7 @@ function updateDashboard() {
             return a.localeCompare(b);
         });
 
+        // اگر کشور انتخاب‌شده قبلی در لیست نبود، ریست شود به همه کشورها
         if (currentSourceCountry !== 'all' && !countrySet.has(currentSourceCountry)) {
             currentSourceCountry = 'all';
         }
@@ -797,9 +799,11 @@ function updateDashboard() {
             let totalProf = 0;
 
             calculatedFinalInvoices.forEach(inv => {
+                // اعمال هم‌زمان فیلتر نوع فاکتور (مجموع / تک / عمده)
                 if (currentSourceFilter === 'retail' && inv.invoiceType !== 'retail') return;
                 if (currentSourceFilter === 'wholesale' && inv.invoiceType === 'retail') return;
 
+                // اعمال هم‌زمان فیلتر کشور
                 const invCountry = inv.customerCountry || 'نامشخص';
                 if (currentSourceCountry !== 'all' && invCountry !== currentSourceCountry) return;
 
@@ -829,6 +833,7 @@ function updateDashboard() {
                 return;
             }
 
+            // اگر منبع بازشده در فیلتر جدید دیگر وجود نداشت، جزئیات بسته شود
             if (selectedSourceDetail && !sourceMap[selectedSourceDetail]) {
                 selectedSourceDetail = null;
             }
@@ -1318,6 +1323,7 @@ function renderCalculator() {
         });
     } else {
         if (currentCalcFilter === 'initial') {
+            // نمایش تمام پیش‌فاکتورهای ثبت اولیه تا بتوان مستقیم از همین‌جا نهایی‌شان کرد
             listToShow = allInvoicesRaw.filter(inv => inv.status === 'ثبت اولیه');
         } else {
             listToShow = filteredFinalInvoices.filter(inv => {
