@@ -32,6 +32,42 @@ const dateFrom = document.getElementById('date-from');
 const dateTo = document.getElementById('date-to');
 const applyDateBtn = document.getElementById('apply-date-btn');
 
+// 🔥 توابع کمکی فاز ۳: زمان استاندارد ترکیه (+03:00)، نرمال‌سازی شماره و تشخیص خرید اول/تکراری 🔥
+function formatTurkeyDateTime(ms = Date.now()) {
+    const trDate = new Date(Number(ms) + 3 * 60 * 60 * 1000);
+    const yyyy = trDate.getUTCFullYear();
+    const mm = String(trDate.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(trDate.getUTCDate()).padStart(2, '0');
+    const hh = String(trDate.getUTCHours()).padStart(2, '0');
+    const min = String(trDate.getUTCMinutes()).padStart(2, '0');
+    const ss = String(trDate.getUTCSeconds()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss}+03:00`;
+}
+
+function normalizePhone(phone) {
+    return String(phone || '').replace(/\D/g, '').replace(/^00/, '');
+}
+
+function detectCustomerOrderType(targetInv, invoicesList) {
+    const normPhone = normalizePhone(targetInv.customerPhone);
+    if (!normPhone) return 'first';
+
+    const hasPreviousPaid = invoicesList.some(other => {
+        if (other.id === targetInv.id && other.collectionName === targetInv.collectionName) return false;
+        if (other.status !== 'نهایی') return false;
+        return normalizePhone(other.customerPhone) === normPhone;
+    });
+    return hasPreviousPaid ? 'repeat' : 'first';
+}
+
+function escapeCsvCell(val) {
+    const str = String(val ?? '');
+    if (/[",\r\n]/.test(str)) {
+        return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+}
+
 // 🔥 تابع هوشمند تشخیص تاریخ موثر فاکتور (تاریخ نهایی شدن برای جدیدها، تاریخ صدور برای قدیمی‌ها) 🔥
 function getEffectiveDate(inv) {
     if (inv.status === 'نهایی' && inv.finalizedAt) {
@@ -71,7 +107,184 @@ onAuthStateChanged(auth, (user) => {
     }
 });
 
-// ساخت خودکار گزینه «ماه گذشته»، کادر جستجو و دکمه پیش‌فاکتورها
+// محاسبه فاکتورهای واجد شرایط خروجی آفلاین گوگل ادز (اعمال دقیق هر ۶ فیلتر ایمنی)
+function getEligibleGoogleAdsInvoices() {
+    const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
+
+    return allInvoicesRaw.filter(inv => {
+        // 1. عمده‌فروشی یا سفارش از سایت عمده
+        if (inv.invoiceType !== 'wholesale' && inv.fromWebsite !== true) return false;
+
+        // 2. پرداخت شده (نهایی) و غیرلغوشده
+        if (inv.status !== 'نهایی') return false;
+
+        // 3. وجود مقدار غیرخالی gclid (هرگز gbraid یا wbraid جایگزین نشوند)
+        const gclid = (inv.attribution && typeof inv.attribution.gclid === 'string')
+            ? inv.attribution.gclid.trim()
+            : '';
+        if (!gclid) return false;
+
+        // 4. سود خالص یورویی اکیداً بزرگ‌تر از صفر
+        if (!inv.isProfitCalculated) return false;
+        const netProfitEur = (inv.net_profit_eur !== undefined && inv.net_profit_eur !== null)
+            ? Number(inv.net_profit_eur)
+            : Number(convertToEuro(inv.netProfit || 0, inv.currency).toFixed(2));
+        if (!Number.isFinite(netProfitEur) || netProfitEur <= 0) return false;
+
+        // 5. زمان پرداخت بعد از زمان کلیک و حداکثر ۹۰ روز
+        const paidMs = Number(inv.paid_at_ms);
+        const clickMs = Number(inv.attribution?.captured_at_ms);
+        if (!inv.paid_at || !Number.isFinite(paidMs) || !Number.isFinite(clickMs)) return false;
+        const diffMs = paidMs - clickMs;
+        if (diffMs <= 0 || diffMs > NINETY_DAYS_MS) return false;
+
+        // 6. وضعیت خروجی باید not_exported باشد
+        const exportStatus = inv.gads_export_status || 'not_exported';
+        if (exportStatus !== 'not_exported') return false;
+
+        return true;
+    });
+}
+
+function updateGoogleAdsExportBar() {
+    const countEl = document.getElementById('gads-eligible-count');
+    const adjBadge = document.getElementById('gads-adj-badge');
+    const exportBtn = document.getElementById('gads-csv-export-btn');
+    if (!countEl || !exportBtn) return;
+
+    const eligible = getEligibleGoogleAdsInvoices();
+    const needsAdjCount = allInvoicesRaw.filter(inv => inv.gads_export_status === 'needs_adjustment').length;
+
+    countEl.textContent = eligible.length;
+    exportBtn.disabled = eligible.length === 0;
+    exportBtn.style.opacity = eligible.length === 0 ? '0.6' : '1';
+    exportBtn.style.cursor = eligible.length === 0 ? 'not-allowed' : 'pointer';
+
+    if (adjBadge) {
+        if (needsAdjCount > 0) {
+            adjBadge.style.display = 'inline-block';
+            adjBadge.textContent = `⚠️ ${needsAdjCount} فاکتور نیازمند اصلاح در ادز`;
+        } else {
+            adjBadge.style.display = 'none';
+        }
+    }
+}
+
+async function handleGoogleAdsCsvExport() {
+    const eligible = getEligibleGoogleAdsInvoices();
+    if (eligible.length === 0) {
+        alert("هیچ فاکتور عمده واجد شرایطی برای خروجی آفلاین گوگل ادز یافت نشد.");
+        return;
+    }
+
+    const previewLines = eligible.slice(0, 10).map(inv => {
+        const val = (inv.net_profit_eur !== undefined && inv.net_profit_eur !== null)
+            ? Number(inv.net_profit_eur)
+            : Number(convertToEuro(inv.netProfit || 0, inv.currency).toFixed(2));
+        const oid = inv.order_id || inv.websiteOrderId || inv.invoiceNumber;
+        return `• ${oid} — سود: ${val.toFixed(2)} EUR`;
+    }).join('\n');
+    const moreText = eligible.length > 10 ? `\n... و ${eligible.length - 10} فاکتور دیگر` : '';
+
+    const confirmed = confirm(
+        `📤 خروجی آفلاین گوگل ادز (عمده)\n\n` +
+        `تعداد فاکتورهای واجد شرایط: ${eligible.length} مورد\n` +
+        `${previewLines}${moreText}\n\n` +
+        `با تایید شما، فایل CSV دانلود شده و وضعیت این فاکتورها در دیتابیس به "exported" تغییر می‌کند تا در خروجی‌های بعدی تکرار نشوند.\n` +
+        `آیا ادامه می‌دهید؟`
+    );
+    if (!confirmed) return;
+
+    const exportBtn = document.getElementById('gads-csv-export-btn');
+    const origBtnText = exportBtn ? exportBtn.textContent : '';
+    if (exportBtn) {
+        exportBtn.disabled = true;
+        exportBtn.textContent = '⏳ در حال آماده‌سازی و ثبت در دیتابیس...';
+    }
+
+    const exportedAtStr = formatTurkeyDateTime(Date.now());
+    const headerRow = "Google Click ID,Conversion Name,Conversion Time,Conversion Value,Conversion Currency,Order ID,Ad User Data,Ad Personalization";
+    const csvRows = [headerRow];
+    const updatesToRun = [];
+
+    eligible.forEach(inv => {
+        const gclid = inv.attribution.gclid.trim();
+        const orderType = inv.customer_order_type || detectCustomerOrderType(inv, allInvoicesRaw);
+        const convName = orderType === 'repeat' ? 'Wholesale_Repeat_Order_Paid' : 'Wholesale_First_Order_Paid';
+        const convTime = inv.paid_at;
+        const netProfitEur = (inv.net_profit_eur !== undefined && inv.net_profit_eur !== null)
+            ? Number(inv.net_profit_eur)
+            : Number(convertToEuro(inv.netProfit || 0, inv.currency).toFixed(2));
+        const convValue = netProfitEur.toFixed(2);
+        const convCurrency = 'EUR';
+        const orderId = inv.order_id || inv.websiteOrderId || inv.invoiceNumber || '';
+        const adUserData = String(inv.consent?.ad_user_data || '').toUpperCase() === 'GRANTED' ? 'GRANTED' : 'DENIED';
+        const adPersonalization = String(inv.consent?.ad_personalization || '').toUpperCase() === 'GRANTED' ? 'GRANTED' : 'DENIED';
+
+        const row = [
+            gclid,
+            convName,
+            convTime,
+            convValue,
+            convCurrency,
+            orderId,
+            adUserData,
+            adPersonalization
+        ].map(escapeCsvCell).join(',');
+
+        csvRows.push(row);
+
+        const payload = {
+            gads_export_status: 'exported',
+            gads_exported_at: exportedAtStr,
+            gads_exported_value_eur: Number(convValue),
+            customer_order_type: orderType,
+            net_profit_eur: Number(convValue)
+        };
+
+        updatesToRun.push({ inv, payload });
+    });
+
+    try {
+        await Promise.all(
+            updatesToRun.map(({ inv, payload }) => updateDoc(doc(db, inv.collectionName, inv.id), payload))
+        );
+
+        // آپدیت حافظه موقت
+        updatesToRun.forEach(({ inv, payload }) => {
+            const idx = allInvoicesRaw.findIndex(i => i.id === inv.id && i.collectionName === inv.collectionName);
+            if (idx > -1) {
+                Object.assign(allInvoicesRaw[idx], payload);
+            }
+        });
+
+        // دانلود فایل CSV استاندارد UTF-8 (بدون BOM جهت سازگاری کامل با Google Ads)
+        const csvContent = csvRows.join('\r\n');
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        const safeDateTag = exportedAtStr.slice(0, 16).replace(/[: ]/g, '-');
+        link.href = url;
+        link.download = `google-ads-wholesale-offline-${safeDateTag}.csv`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+
+        if (exportBtn) exportBtn.textContent = origBtnText;
+        applyDateFilter();
+        alert(`✅ فایل CSV شامل ${eligible.length} تبدیل آفلاین با موفقیت دانلود شد و وضعیت فاکتورها به "exported" تغییر کرد.`);
+    } catch (err) {
+        console.error("Google Ads CSV Export Error:", err);
+        alert("خطا در بروزرسانی وضعیت فاکتورها در دیتابیس. فایل دانلود نشد تا از گزارش تکراری جلوگیری شود.");
+        if (exportBtn) {
+            exportBtn.textContent = origBtnText;
+            updateGoogleAdsExportBar();
+        }
+    }
+}
+
+// ساخت خودکار گزینه «ماه گذشته»، نوار خروجی گوگل ادز، کادر جستجو و دکمه پیش‌فاکتورها
 function setupCalculatorToolbar() {
     // افزودن خودکار گزینه «ماه گذشته» به منوی فیلتر تاریخ در صورت عدم وجود
     if (dateRangeSelect && !dateRangeSelect.querySelector('option[value="lastMonth"]')) {
@@ -105,12 +318,32 @@ function setupCalculatorToolbar() {
         });
     }
 
+    // نوار خروجی آفلاین گوگل ادز در بخش مدیریتی
+    if (calcList && !document.getElementById('gads-export-bar')) {
+        const gadsBar = document.createElement('div');
+        gadsBar.id = 'gads-export-bar';
+        gadsBar.style.cssText = 'margin: 15px 0 10px 0; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; background: #eef5ff; padding: 12px 16px; border-radius: 8px; border: 1px solid #bcd4f6;';
+        gadsBar.innerHTML = `
+            <div style="display:flex; align-items:center; flex-wrap:wrap; gap:10px; font-size:13px; color:#1b4f72;">
+                <span>📣 <strong>خروجی آفلاین گوگل ادز (عمده):</strong></span>
+                <span style="background:#fff; padding:3px 10px; border-radius:12px; border:1px solid #aecbfa; font-weight:bold;">
+                    آماده ارسال: <span id="gads-eligible-count" style="color:#1a73e8;">0</span> فاکتور
+                </span>
+                <span id="gads-adj-badge" style="display:none; background:#fdecea; color:#c0392b; border:1px solid #e74c3c; padding:3px 10px; border-radius:12px; font-weight:bold; font-size:12px;"></span>
+            </div>
+            <button id="gads-csv-export-btn" style="background:#1a73e8; color:#fff; border:none; padding:8px 16px; border-radius:6px; font-family:inherit; font-size:13px; font-weight:bold; cursor:pointer;">📤 خروجی CSV گوگل ادز (عمده)</button>
+        `;
+        calcList.parentNode.insertBefore(gadsBar, calcList);
+
+        document.getElementById('gads-csv-export-btn').addEventListener('click', handleGoogleAdsCsvExport);
+    }
+
     if (calcList && !document.getElementById('calc-search-box')) {
         const searchWrapper = document.createElement('div');
-        searchWrapper.style.cssText = 'margin: 15px 0; display: flex; gap: 10px; align-items: center; background: #fff; padding: 12px 15px; border-radius: 8px; border: 1px solid #dcdde1; box-shadow: 0 2px 6px rgba(0,0,0,0.04);';
+        searchWrapper.style.cssText = 'margin: 10px 0 15px 0; display: flex; gap: 10px; align-items: center; background: #fff; padding: 12px 15px; border-radius: 8px; border: 1px solid #dcdde1; box-shadow: 0 2px 6px rgba(0,0,0,0.04);';
         searchWrapper.innerHTML = `
             <span style="font-size: 18px;">🔍</span>
-            <input type="text" id="calc-search-box" placeholder="جستجوی شماره فاکتور (مثلاً INV-123456)، نام مشتری یا شماره تماس در کل فاکتورها..." style="flex: 1; border: none; outline: none; font-size: 14px; font-family: inherit;">
+            <input type="text" id="calc-search-box" placeholder="جستجوی شماره فاکتور (مثلاً INV-123456 یا ORD-...)، نام مشتری یا شماره تماس در کل فاکتورها..." style="flex: 1; border: none; outline: none; font-size: 14px; font-family: inherit;">
             <button id="calc-search-clear" style="display: none; background: #e74c3c; color: #fff; border: none; padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 12px;">پاک کردن ✖</button>
         `;
         calcList.parentNode.insertBefore(searchWrapper, calcList);
@@ -242,6 +475,7 @@ function applyDateFilter() {
 
     filteredFinalInvoices = filteredAllInvoices.filter(inv => inv.status === 'نهایی');
 
+    updateGoogleAdsExportBar();
     updateDashboard();
     renderCalculator();
     renderSellersStats();
@@ -420,7 +654,6 @@ function updateDashboard() {
     const renderSourcesPanel = (container) => {
         container.style.cssText = 'width:100%; margin-bottom:20px;';
 
-        // استخراج لیست تمام کشورهای موجود در داده‌های ثبت‌شده
         const countrySet = new Set();
         allInvoicesRaw.forEach(inv => {
             if (inv.status === 'نهایی' && inv.isProfitCalculated) {
@@ -433,7 +666,6 @@ function updateDashboard() {
             return a.localeCompare(b);
         });
 
-        // اگر کشور انتخاب‌شده قبلی در لیست نبود، ریست شود به همه کشورها
         if (currentSourceCountry !== 'all' && !countrySet.has(currentSourceCountry)) {
             currentSourceCountry = 'all';
         }
@@ -565,11 +797,9 @@ function updateDashboard() {
             let totalProf = 0;
 
             calculatedFinalInvoices.forEach(inv => {
-                // اعمال هم‌زمان فیلتر نوع فاکتور (مجموع / تک / عمده)
                 if (currentSourceFilter === 'retail' && inv.invoiceType !== 'retail') return;
                 if (currentSourceFilter === 'wholesale' && inv.invoiceType === 'retail') return;
 
-                // اعمال هم‌زمان فیلتر کشور
                 const invCountry = inv.customerCountry || 'نامشخص';
                 if (currentSourceCountry !== 'all' && invCountry !== currentSourceCountry) return;
 
@@ -599,7 +829,6 @@ function updateDashboard() {
                 return;
             }
 
-            // اگر منبع بازشده در فیلتر جدید دیگر وجود نداشت، جزئیات بسته شود
             if (selectedSourceDetail && !sourceMap[selectedSourceDetail]) {
                 selectedSourceDetail = null;
             }
@@ -1061,7 +1290,7 @@ function executePieCharts(labels, retData, whoData) {
 }
 
 // ----------------------------------------------------
-// بخش محاسبه سود، جستجوی سراسری، نهایی‌سازی و ثبت منبع
+// بخش محاسبه سود، جستجوی سراسری، نهایی‌سازی، ثبت منبع و مدیریت گوگل ادز
 // ----------------------------------------------------
 function renderCalculator() {
     const calcList = document.getElementById('calculator-list');
@@ -1082,13 +1311,13 @@ function renderCalculator() {
     if (calcSearchQuery !== '') {
         listToShow = allInvoicesRaw.filter(inv => {
             const matchInvNo = (inv.invoiceNumber || '').toLowerCase().includes(calcSearchQuery);
+            const matchOrderId = (inv.order_id || '').toLowerCase().includes(calcSearchQuery);
             const matchName = (inv.customerName || '').toLowerCase().includes(calcSearchQuery);
             const matchPhone = (inv.customerPhone || '').toLowerCase().includes(calcSearchQuery);
-            return matchInvNo || matchName || matchPhone;
+            return matchInvNo || matchOrderId || matchName || matchPhone;
         });
     } else {
         if (currentCalcFilter === 'initial') {
-            // نمایش تمام پیش‌فاکتورهای ثبت اولیه تا بتوان مستقیم از همین‌جا نهایی‌شان کرد
             listToShow = allInvoicesRaw.filter(inv => inv.status === 'ثبت اولیه');
         } else {
             listToShow = filteredFinalInvoices.filter(inv => {
@@ -1117,6 +1346,7 @@ function renderCalculator() {
         const shippingCharged = parseFloat(inv.shippingCost) || 0;
         const discount = parseFloat(inv.discount) || 0;
         const sellerName = inv.salespersonName || 'نامشخص'; 
+        const currentOrderType = inv.customer_order_type || detectCustomerOrderType(inv, allInvoicesRaw);
         
         let statusOptions = '';
         statusLabels.forEach(lbl => {
@@ -1128,6 +1358,23 @@ function renderCalculator() {
             sourceOptions += `<option value="${src}" ${inv.leadSource === src ? 'selected' : ''}>${src}</option>`;
         });
         sourceOptions += `<option value="add_new" style="background:#f1f2f6; font-weight:bold; color:#2980b9;">➕ منبع جدید...</option>`;
+
+        // نشانگرهای ردیابی گوگل ادز و وضعیت خروجی
+        const gadsSourceBadge = (inv.attribution && inv.attribution.gclid)
+            ? `<span style="font-size:11px; background:#e8f0fe; color:#1a73e8; padding:3px 8px; border-radius:4px; font-weight:bold;">📣 Google Ads</span>`
+            : '';
+
+        let gadsExportBadge = '';
+        if (inv.gads_export_status === 'exported') {
+            const repVal = inv.gads_exported_value_eur !== undefined ? ` (${Number(inv.gads_exported_value_eur).toFixed(2)} €)` : '';
+            gadsExportBadge = `<span style="font-size:11px; background:#1e8449; color:#fff; padding:3px 8px; border-radius:4px; font-weight:bold;">✅ گزارش‌شده به ادز${repVal}</span>`;
+        } else if (inv.gads_export_status === 'needs_adjustment') {
+            const oldVal = inv.gads_exported_value_eur !== undefined ? `${Number(inv.gads_exported_value_eur).toFixed(2)} €` : '-';
+            const newVal = inv.status === 'کنسل شده'
+                ? 'لغو شده'
+                : (inv.net_profit_eur !== undefined ? `سود جدید: ${Number(inv.net_profit_eur).toFixed(2)} €` : 'نیازمند بررسی');
+            gadsExportBadge = `<span style="font-size:11px; background:#e74c3c; color:#fff; padding:3px 8px; border-radius:4px; font-weight:bold;">⚠️ نیازمند اصلاح ادز (قبلی: ${oldVal} ➔ ${newVal})</span>`;
+        }
 
         let itemsHTML = '';
         (inv.items || []).forEach((item, idx) => {
@@ -1144,9 +1391,12 @@ function renderCalculator() {
             <div class="inv-header" style="flex-wrap: wrap; gap: 10px;">
                 <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
                     <span style="font-size:18px; font-weight:bold;">${inv.invoiceNumber}</span>
+                    ${inv.order_id ? `<span style="font-size:11px; background:#34495e; color:#ecf0f1; padding:2px 6px; border-radius:4px;">${escapeHtml(inv.order_id)}</span>` : ''}
                     <span style="font-size:12px; background:#f1c40f; color:#000; padding:3px 8px; border-radius:4px;">${inv.invoiceType === 'retail' ? 'تک فروشی' : 'عمده فروشی'}</span>
                     <span style="font-size:11px; background:${inv.isProfitCalculated ? '#2ecc71' : '#e67e22'}; color:#fff; padding:3px 8px; border-radius:4px;">${inv.isProfitCalculated ? '✅ سود محاسبه شده' : '⏳ در انتظار محاسبه'}</span>
-                    <span style="font-size:12px; color:#ecf0f1;">📅 صدور: ${createdDateStr} ${finalizedDateStr ? `| 🎯 نهایی: <strong>${finalizedDateStr}</strong>` : ''}</span>
+                    ${gadsSourceBadge}
+                    ${gadsExportBadge}
+                    <span style="font-size:12px; color:#ecf0f1;">📅 صدور: ${createdDateStr} ${finalizedDateStr ? `| 🎯 نهایی: <strong>${finalizedDateStr}</strong>` : ''} ${inv.paid_at ? `| 💳 پرداخت: <strong dir="ltr">${escapeHtml(inv.paid_at)}</strong>` : ''}</span>
                 </div>
                 <div style="display:flex; align-items:center; flex-wrap:wrap; gap:10px; font-size:14px;">
                     <span>مشتری: <strong>${inv.customerName}</strong> (${inv.customerCountry || '-'})</span> | 
@@ -1154,6 +1404,10 @@ function renderCalculator() {
                     <span>مبلغ فاکتور: <strong style="color:#f1c40f;">${inv.grandTotal.toFixed(2)} ${inv.currency}</strong></span>
                     <select class="calc-source-select" data-id="${inv.id}" data-col="${inv.collectionName}" style="padding:4px 8px; border-radius:4px; border:1px solid #e67e22; background:#fdf2e9; font-family:inherit; font-size:12px; cursor:pointer;">
                         ${sourceOptions}
+                    </select>
+                    <select class="calc-order-type-select" data-id="${inv.id}" data-col="${inv.collectionName}" title="نوع خرید مشتری (تشخیص خودکار با قابلیت اصلاح دستی)" style="padding:4px 8px; border-radius:4px; border:1px solid #3498db; background:#ebf5fb; color:#1b4f72; font-weight:bold; font-family:inherit; font-size:12px; cursor:pointer;">
+                        <option value="first" ${currentOrderType === 'first' ? 'selected' : ''}>🆕 خرید اول</option>
+                        <option value="repeat" ${currentOrderType === 'repeat' ? 'selected' : ''}>🔁 خرید تکراری</option>
                     </select>
                     <select class="calc-status-select" data-id="${inv.id}" data-col="${inv.collectionName}" style="padding:4px 8px; border-radius:4px; border:none; background:${inv.status === 'نهایی' ? '#27ae60' : '#ecf0f1'}; color:${inv.status === 'نهایی' ? '#fff' : '#2c3e50'}; font-weight:bold; font-family:inherit; font-size:12px; cursor:pointer;">
                         ${statusOptions}
@@ -1183,8 +1437,11 @@ function renderCalculator() {
                         </div>
                     </div>
 
-                    <div style="display:flex; justify-content:space-between; align-items:center;">
-                        <span style="font-weight:bold; font-size:18px;">سود خالص نهایی: <span id="profit-display-${inv.id}">${inv.netProfit ? inv.netProfit.toFixed(2) : '0.00'}</span> ${inv.currency}</span>
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+                        <span style="font-weight:bold; font-size:18px;">
+                            سود خالص نهایی: <span id="profit-display-${inv.id}">${inv.netProfit ? inv.netProfit.toFixed(2) : '0.00'}</span> ${inv.currency}
+                            ${inv.currency !== '€' ? `<span style="font-size:13px; color:#7f8c8d; margin-right:8px;">(معادل یورو: <span id="profit-eur-${inv.id}">0.00</span> €)</span>` : ''}
+                        </span>
                         <button class="btn-success save-profit-btn" data-id="${inv.id}" data-col="${inv.collectionName}" style="padding:10px 20px; border:none; border-radius:4px; cursor:pointer;">💾 تایید و ذخیره سود</button>
                     </div>
                 </div>
@@ -1218,17 +1475,58 @@ function renderCalculator() {
             }
         });
 
-        // رویداد تغییر وضعیت فاکتور (نهایی کردن مستقیم در صفحه سود)
+        // رویداد تغییر دستی نوع سفارش مشتری (خرید اول / خرید تکراری)
+        const orderTypeSelect = div.querySelector('.calc-order-type-select');
+        orderTypeSelect.addEventListener('change', async (e) => {
+            const newOrderType = e.target.value;
+            try {
+                e.target.disabled = true;
+                await updateDoc(doc(db, inv.collectionName, inv.id), { customer_order_type: newOrderType });
+                const invIndexRaw = allInvoicesRaw.findIndex(i => i.id === inv.id && i.collectionName === inv.collectionName);
+                if (invIndexRaw > -1) allInvoicesRaw[invIndexRaw].customer_order_type = newOrderType;
+                inv.customer_order_type = newOrderType;
+                e.target.disabled = false;
+                updateGoogleAdsExportBar();
+            } catch (err) {
+                alert("خطا در ثبت نوع خرید مشتری");
+                e.target.disabled = false;
+            }
+        });
+
+        // رویداد تغییر وضعیت فاکتور (نهایی کردن مستقیم در صفحه سود + ثبت paid_at و بررسی اصلاح ادز)
         const statusSelect = div.querySelector('.calc-status-select');
         statusSelect.addEventListener('change', async (e) => {
             const newStatus = e.target.value;
+            const prevStatus = inv.status;
             try {
                 e.target.disabled = true;
                 const updatePayload = { status: newStatus };
-                // ثبت تاریخ دقیق نهایی شدن فقط زمانی که فاکتور به حالت نهایی تغییر می‌کند
-                if (newStatus === 'نهایی' && inv.status !== 'نهایی') {
-                    updatePayload.finalizedAt = serverTimestamp();
+
+                if (newStatus === 'نهایی') {
+                    if (prevStatus !== 'نهایی') {
+                        updatePayload.finalizedAt = serverTimestamp();
+                    }
+                    if (prevStatus !== 'نهایی' || !inv.paid_at) {
+                        const nowMs = Date.now();
+                        updatePayload.paid_at = formatTurkeyDateTime(nowMs);
+                        updatePayload.paid_at_ms = nowMs;
+                    }
+                    if (!inv.customer_order_type) {
+                        updatePayload.customer_order_type = orderTypeSelect.value || detectCustomerOrderType(inv, allInvoicesRaw);
+                    }
+                    if (!inv.gads_export_status) {
+                        updatePayload.gads_export_status = "not_exported";
+                    }
+                } else {
+                    if (prevStatus === 'نهایی') {
+                        updatePayload.paid_at = null;
+                        updatePayload.paid_at_ms = null;
+                    }
+                    if (inv.gads_export_status === 'exported') {
+                        updatePayload.gads_export_status = "needs_adjustment";
+                    }
                 }
+
                 await updateDoc(doc(db, inv.collectionName, inv.id), updatePayload);
                 const invIndexRaw = allInvoicesRaw.findIndex(i => i.id === inv.id && i.collectionName === inv.collectionName);
                 if (invIndexRaw > -1) {
@@ -1236,6 +1534,16 @@ function renderCalculator() {
                         allInvoicesRaw[invIndexRaw].finalizedAt = new Date();
                     }
                     allInvoicesRaw[invIndexRaw].status = newStatus;
+                    if (updatePayload.paid_at !== undefined) {
+                        allInvoicesRaw[invIndexRaw].paid_at = updatePayload.paid_at;
+                        allInvoicesRaw[invIndexRaw].paid_at_ms = updatePayload.paid_at_ms;
+                    }
+                    if (updatePayload.customer_order_type) {
+                        allInvoicesRaw[invIndexRaw].customer_order_type = updatePayload.customer_order_type;
+                    }
+                    if (updatePayload.gads_export_status) {
+                        allInvoicesRaw[invIndexRaw].gads_export_status = updatePayload.gads_export_status;
+                    }
                 }
                 e.target.disabled = false;
                 applyDateFilter();
@@ -1272,6 +1580,11 @@ function renderCalculator() {
             const netProfEl = document.getElementById(`profit-display-${inv.id}`);
             netProfEl.textContent = netProfit.toFixed(2);
             netProfEl.style.color = netProfit < 0 ? '#e74c3c' : '#27ae60';
+
+            const eurEl = document.getElementById(`profit-eur-${inv.id}`);
+            if (eurEl) {
+                eurEl.textContent = convertToEuro(netProfit, inv.currency).toFixed(2);
+            }
         };
 
         div.querySelectorAll('.item-cost-input, .live-calc-input').forEach(inp => {
@@ -1297,20 +1610,41 @@ function renderCalculator() {
 
             const actualShip = parseFloat(document.getElementById(`actual-ship-${inv.id}`).value) || 0;
             const netProfit = inv.grandTotal - (totalCostOfGoods + actualShip);
+            const netProfitEur = Number(convertToEuro(netProfit, inv.currency).toFixed(2));
+            const selectedOrderType = orderTypeSelect ? orderTypeSelect.value : detectCustomerOrderType(inv, allInvoicesRaw);
 
             const updatePayload = {
                 items: updatedItems,
                 actualShippingCost: actualShip,
                 costOfGoods: totalCostOfGoods,
                 netProfit: netProfit,
+                net_profit_eur: netProfitEur,
+                customer_order_type: selectedOrderType,
                 isProfitCalculated: true
             };
 
-            // اگر فاکتور هنوز ثبت اولیه بود، با ذخیره سود خودکار نهایی شود و تاریخ امروز را بگیرد
+            // اگر فاکتور هنوز ثبت اولیه بود، با ذخیره سود خودکار نهایی شود و زمان پرداخت +03:00 را بگیرد
             const wasNotFinal = inv.status !== 'نهایی';
             if (wasNotFinal) {
                 updatePayload.status = 'نهایی';
                 updatePayload.finalizedAt = serverTimestamp();
+                if (!inv.paid_at) {
+                    const nowMs = Date.now();
+                    updatePayload.paid_at = formatTurkeyDateTime(nowMs);
+                    updatePayload.paid_at_ms = nowMs;
+                }
+            }
+
+            // مدیریت وضعیت گزارش‌دهی به گوگل ادز و تشخیص تغییر مبلغ سود پس از گزارش
+            if (!inv.gads_export_status) {
+                updatePayload.gads_export_status = "not_exported";
+            } else if (inv.gads_export_status === 'exported') {
+                const prevExportedVal = inv.gads_exported_value_eur !== undefined
+                    ? Number(inv.gads_exported_value_eur)
+                    : Number(inv.net_profit_eur ?? 0);
+                if (Math.abs(netProfitEur - prevExportedVal) > 0.009) {
+                    updatePayload.gads_export_status = "needs_adjustment";
+                }
             }
 
             try {
@@ -1323,10 +1657,19 @@ function renderCalculator() {
                     allInvoicesRaw[invIndexRaw].items = updatedItems;
                     allInvoicesRaw[invIndexRaw].actualShippingCost = actualShip;
                     allInvoicesRaw[invIndexRaw].netProfit = netProfit;
+                    allInvoicesRaw[invIndexRaw].net_profit_eur = netProfitEur;
+                    allInvoicesRaw[invIndexRaw].customer_order_type = selectedOrderType;
                     allInvoicesRaw[invIndexRaw].isProfitCalculated = true;
                     if (wasNotFinal) {
                         allInvoicesRaw[invIndexRaw].status = 'نهایی';
                         allInvoicesRaw[invIndexRaw].finalizedAt = new Date();
+                    }
+                    if (updatePayload.paid_at) {
+                        allInvoicesRaw[invIndexRaw].paid_at = updatePayload.paid_at;
+                        allInvoicesRaw[invIndexRaw].paid_at_ms = updatePayload.paid_at_ms;
+                    }
+                    if (updatePayload.gads_export_status) {
+                        allInvoicesRaw[invIndexRaw].gads_export_status = updatePayload.gads_export_status;
                     }
                 }
                 
