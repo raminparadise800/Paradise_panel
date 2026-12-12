@@ -48,9 +48,14 @@ const langSelector = document.getElementById('lang-selector');
 let currentCurrency = "€";
 const currencyCodes = { "€": "EUR", "£": "GBP", "$": "USD", "₺": "TRY" };
 
-// وضعیت‌های مربوط به سفارش ورودی از سایت عمده
+// وضعیت‌های مربوط به سفارش ورودی از سایت عمده و ردیابی گوگل ادز (فقط‌خواندنی)
 let importedFromWebsite = false;
 let importedWebsiteOrderId = null;
+let importedOrderId = null;
+let importedInitialCreatedAt = null;
+let importedAttribution = null;
+let importedConsent = null;
+let existingProtectedFlags = null;
 let shippingNeedsReview = false;
 
 // 🔥 دیکشنری آپدیت شده با عبارت ارسال تا کارگو 🔥
@@ -66,6 +71,10 @@ const urlParams = new URLSearchParams(window.location.search);
 let isEditMode = urlParams.get('edit') === 'true';
 let editId = urlParams.get('id');
 let editCol = urlParams.get('col');
+
+function isNonEmptyObject(obj) {
+    return obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length > 0;
+}
 
 // دیکد کردن UTF-8 Safe Base64 ارسالی از سایت عمده
 function decodeWebsiteImport(encoded) {
@@ -92,6 +101,20 @@ function showWebsiteBanner(bgColor, borderColor, textColor, htmlContent) {
     banner.style.cssText = `max-width: 850px; margin: 0 auto 15px auto; background: ${bgColor}; border: 2px solid ${borderColor}; color: ${textColor}; padding: 14px 18px; border-radius: 6px; direction: rtl; font-family: Tahoma, sans-serif; font-size: 13px; line-height: 1.8; box-shadow: 0 3px 8px rgba(0,0,0,0.08);`;
     banner.innerHTML = htmlContent;
     invoiceCapture.parentNode.insertBefore(banner, invoiceCapture);
+}
+
+function buildAttributionBadgeHtml(attr) {
+    if (!isNonEmptyObject(attr)) return '';
+    if (attr.gclid && String(attr.gclid).trim() !== '') {
+        return ` <span style="display:inline-block; background:#e8f0fe; color:#1a73e8; border:1px solid #aecbfa; padding:1px 8px; border-radius:4px; font-size:11px; font-weight:bold; margin-right:6px;">📣 منبع: Google Ads</span>`;
+    }
+    if (attr.gbraid || attr.wbraid) {
+        return ` <span style="display:inline-block; background:#fef7e0; color:#b06000; border:1px solid #fdd663; padding:1px 8px; border-radius:4px; font-size:11px; font-weight:bold; margin-right:6px;">📣 منبع: Google Ads (بدون GCLID)</span>`;
+    }
+    if (attr.utm_source) {
+        return ` <span style="display:inline-block; background:#f1f3f4; color:#3c4043; border:1px solid #dadce0; padding:1px 8px; border-radius:4px; font-size:11px; font-weight:bold; margin-right:6px;">📣 منبع: ${String(attr.utm_source)}</span>`;
+    }
+    return '';
 }
 
 // فعال‌سازی قفل ایمنی و چشمک‌زن قرمز برای هزینه ارسال
@@ -186,7 +209,12 @@ async function handleWebsiteImport(encodedStr) {
     }
 
     importedFromWebsite = true;
-    importedWebsiteOrderId = importData.websiteOrderId || null;
+    importedWebsiteOrderId = importData.websiteOrderId || importData.order_id || null;
+    importedOrderId = importData.order_id || importData.websiteOrderId || null;
+    importedInitialCreatedAt = importData.initial_created_at || null;
+    importedAttribution = isNonEmptyObject(importData.attribution) ? importData.attribution : null;
+    importedConsent = isNonEmptyObject(importData.consent) ? importData.consent : null;
+    existingProtectedFlags = null;
 
     const targetInvoiceType = importData.invoiceType === 'retail' ? 'retail' : 'wholesale';
     const targetCol = targetInvoiceType === 'wholesale' ? "Wholesale_Invoices" : "Retail_Invoices";
@@ -194,22 +222,33 @@ async function handleWebsiteImport(encodedStr) {
     let existingActiveDoc = null;
     let existingFinalizedDoc = null;
 
-    // بررسی وجود فاکتور قبلی با همین شناسه سفارش سایت
-    if (importedWebsiteOrderId) {
-        try {
-            const q = query(collection(db, targetCol), where("websiteOrderId", "==", importedWebsiteOrderId));
-            const snap = await getDocs(q);
-            snap.forEach(d => {
-                const docData = { id: d.id, ...d.data() };
-                if (docData.status === 'نهایی') {
-                    existingFinalizedDoc = docData;
-                } else if (docData.status !== 'کنسل شده') {
-                    existingActiveDoc = docData;
-                }
-            });
-        } catch (err) {
-            console.error("Error checking existing website order:", err);
+    // بررسی وجود فاکتور قبلی با همین شناسه سفارش سایت (websiteOrderId یا order_id)
+    const lookupMatches = new Map();
+    try {
+        if (importedWebsiteOrderId) {
+            const q1 = query(collection(db, targetCol), where("websiteOrderId", "==", importedWebsiteOrderId));
+            const snap1 = await getDocs(q1);
+            snap1.forEach(d => lookupMatches.set(d.id, { id: d.id, ...d.data() }));
         }
+        if (importedOrderId && importedOrderId !== importedWebsiteOrderId) {
+            const q2 = query(collection(db, targetCol), where("order_id", "==", importedOrderId));
+            const snap2 = await getDocs(q2);
+            snap2.forEach(d => lookupMatches.set(d.id, { id: d.id, ...d.data() }));
+        } else if (importedOrderId && lookupMatches.size === 0) {
+            const q3 = query(collection(db, targetCol), where("order_id", "==", importedOrderId));
+            const snap3 = await getDocs(q3);
+            snap3.forEach(d => lookupMatches.set(d.id, { id: d.id, ...d.data() }));
+        }
+
+        lookupMatches.forEach(docData => {
+            if (docData.status === 'نهایی') {
+                existingFinalizedDoc = docData;
+            } else if (docData.status !== 'کنسل شده') {
+                existingActiveDoc = docData;
+            }
+        });
+    } catch (err) {
+        console.error("Error checking existing website order:", err);
     }
 
     // تنظیم ارز
@@ -224,10 +263,22 @@ async function handleWebsiteImport(encodedStr) {
     invoiceTypeSelect.value = targetInvoiceType;
 
     if (existingActiveDoc) {
-        // 🔄 حالت آپدیت روی فاکتور ثبت‌اولیه قبلی با حفظ شماره فاکتور
+        // 🔄 حالت آپدیت روی فاکتور ثبت‌اولیه قبلی با حفظ شماره فاکتور و محافظت کامل از داده‌های ردیابی قبلی
         isEditMode = true;
         editId = existingActiveDoc.id;
         editCol = targetCol;
+
+        existingProtectedFlags = {
+            hasOrderId: Boolean(existingActiveDoc.order_id),
+            hasInitialCreatedAt: Boolean(existingActiveDoc.initial_created_at),
+            hasAttribution: isNonEmptyObject(existingActiveDoc.attribution),
+            hasConsent: isNonEmptyObject(existingActiveDoc.consent),
+            hasExportStatus: Boolean(existingActiveDoc.gads_export_status)
+        };
+
+        const effectiveAttrForBadge = isNonEmptyObject(existingActiveDoc.attribution)
+            ? existingActiveDoc.attribution
+            : importedAttribution;
 
         saveExportBtn.textContent = "💾 بروزرسانی فاکتور و دریافت عکس";
         saveExportBtn.style.backgroundColor = "#f39c12";
@@ -251,8 +302,8 @@ async function handleWebsiteImport(encodedStr) {
 
         showWebsiteBanner(
             '#fff8e1', '#f39c12', '#7e5109',
-            `<strong>🔄 حالت آپدیت سفارش سایت (شماره فاکتور: ${generatedInvoiceNumber})</strong><br>
-            اقلام جدول با تغییرات جدید سبد خرید سایت جایگزین شد. اگر قبلاً کالایی را به صورت دستی از واتساپ به این فاکتور اضافه کرده بودید، قبل از ذخیره با لیست قبلی مقایسه کنید:
+            `<strong>🔄 حالت آپدیت سفارش سایت (شماره فاکتور: ${generatedInvoiceNumber})</strong>${buildAttributionBadgeHtml(effectiveAttrForBadge)}<br>
+            اقلام جدول با تغییرات جدید سبد خرید سایت جایگزین شد (داده‌های ردیابی و رضایت قبلی بدون تغییر محافظت می‌شوند). اگر قبلاً کالایی را به صورت دستی از واتساپ به این فاکتور اضافه کرده بودید، قبل از ذخیره با لیست قبلی مقایسه کنید:
             <details style="margin-top:6px; background:#fff; padding:8px 10px; border-radius:4px; border:1px solid #f5cba7;">
                 <summary style="cursor:pointer; font-weight:bold; color:#b9770e;">📋 مشاهده لیست اقلام قبلی این فاکتور (${(existingActiveDoc.items || []).length} قلم)</summary>
                 <div style="margin-top:6px; font-size:12px; color:#444;">${prevItemsSummary || 'موردی ثبت نشده بود'}</div>
@@ -278,13 +329,13 @@ async function handleWebsiteImport(encodedStr) {
         if (existingFinalizedDoc) {
             showWebsiteBanner(
                 '#fdecea', '#e74c3c', '#922b21',
-                `<strong>⚠️ توجه: فاکتور قبلی این لینک (شماره ${existingFinalizedDoc.invoiceNumber}) قبلاً «نهایی» شده است!</strong><br>
+                `<strong>⚠️ توجه: فاکتور قبلی این لینک (شماره ${existingFinalizedDoc.invoiceNumber}) قبلاً «نهایی» شده است!</strong>${buildAttributionBadgeHtml(importedAttribution)}<br>
                 برای جلوگیری از خراب شدن حسابداری ماه‌های قبل، این سفارش به صورت یک <strong>فاکتور جدید (${generatedInvoiceNumber})</strong> باز شده است. لطفاً فروشنده و هزینه ارسال را وارد کنید.`
             );
         } else {
             showWebsiteBanner(
                 '#eafaf1', '#27ae60', '#196f3d',
-                `<strong>🌐 سفارش ورودی از سایت عمده (بارگذاری خودکار انجام شد)</strong><br>
+                `<strong>🌐 سفارش ورودی از سایت عمده (بارگذاری خودکار انجام شد)</strong>${buildAttributionBadgeHtml(importedAttribution)}<br>
                 لطفاً <strong>فروشنده</strong>، مشخصات مشتری (در صورت ناقص بودن) و <strong>هزینه ارسال</strong> را بررسی و وارد کرده و روی «ثبت نهایی و دریافت عکس» کلیک کنید.`
             );
         }
@@ -357,6 +408,14 @@ async function init() {
                 shippingInput.value = data.shippingCost || 0;
                 shippingInput.dataset.baseValue = data.shippingCost || 0;
                 shippingInput.dataset.baseCurrency = currentCurrency;
+
+                // نمایش نشانگر کوچک مدیریتی (خارج از تصویر فاکتور) در صورت وجود ردیابی تبلیغاتی
+                if (isNonEmptyObject(data.attribution)) {
+                    showWebsiteBanner(
+                        '#eef5ff', '#3498db', '#1b4f72',
+                        `<strong>📌 اطلاعات مدیریتی سفارش:</strong> ${data.order_id ? `کد سفارش: <strong>${data.order_id}</strong>` : ''}${buildAttributionBadgeHtml(data.attribution)} <span style="font-size:11px; color:#555;">(فقط‌خواندنی — روی تصویر فاکتور مشتری چاپ نمی‌شود)</span>`
+                    );
+                }
 
                 invoiceBody.innerHTML = ''; 
                 
@@ -660,11 +719,34 @@ saveExportBtn.addEventListener('click', async () => {
         grandTotal: parseFloat(document.getElementById('grand-total').textContent)
     };
 
-    // افزودن برچسب سفارش سایت در صورت انتقال از سایت عمده
+    // افزودن فیلدهای سفارش سایت و ردیابی گوگل ادز با محافظت کامل هنگام آپدیت
     if (importedFromWebsite) {
         invoicePayload.fromWebsite = true;
         if (importedWebsiteOrderId) {
             invoicePayload.websiteOrderId = importedWebsiteOrderId;
+        }
+        if (isEditMode && existingProtectedFlags) {
+            // هنگام آپدیت فاکتور قبلی، فقط در صورتی فیلد ردیابی اضافه شود که قبلاً روی سند وجود نداشته باشد
+            if (!existingProtectedFlags.hasOrderId && importedOrderId) {
+                invoicePayload.order_id = importedOrderId;
+            }
+            if (!existingProtectedFlags.hasInitialCreatedAt && importedInitialCreatedAt) {
+                invoicePayload.initial_created_at = importedInitialCreatedAt;
+            }
+            if (!existingProtectedFlags.hasAttribution && importedAttribution) {
+                invoicePayload.attribution = importedAttribution;
+            }
+            if (!existingProtectedFlags.hasConsent && importedConsent) {
+                invoicePayload.consent = importedConsent;
+            }
+            if (!existingProtectedFlags.hasExportStatus) {
+                invoicePayload.gads_export_status = "not_exported";
+            }
+        } else if (!isEditMode) {
+            if (importedOrderId) invoicePayload.order_id = importedOrderId;
+            if (importedInitialCreatedAt) invoicePayload.initial_created_at = importedInitialCreatedAt;
+            if (importedAttribution) invoicePayload.attribution = importedAttribution;
+            if (importedConsent) invoicePayload.consent = importedConsent;
         }
     }
 
@@ -675,6 +757,7 @@ saveExportBtn.addEventListener('click', async () => {
         } else {
             invoicePayload.invoiceNumber = generatedInvoiceNumber;
             invoicePayload.status = "ثبت اولیه";
+            invoicePayload.gads_export_status = "not_exported";
             invoicePayload.timestamp = serverTimestamp();
             await addDoc(collection(db, collectionName), invoicePayload);
         }
