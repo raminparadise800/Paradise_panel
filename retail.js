@@ -76,6 +76,14 @@ function isNonEmptyObject(obj) {
     return obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length > 0;
 }
 
+function escapeHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&')
+        .replace(/</g, '<')
+        .replace(/>/g, '>')
+        .replace(/"/g, '"');
+}
+
 // دیکد کردن UTF-8 Safe Base64 ارسالی از سایت عمده
 function decodeWebsiteImport(encoded) {
     let base64 = encoded.replace(/-/g, '+').replace(/_/g, '/');
@@ -112,7 +120,7 @@ function buildAttributionBadgeHtml(attr) {
         return ` <span style="display:inline-block; background:#fef7e0; color:#b06000; border:1px solid #fdd663; padding:1px 8px; border-radius:4px; font-size:11px; font-weight:bold; margin-right:6px;">📣 منبع: Google Ads (بدون GCLID)</span>`;
     }
     if (attr.utm_source) {
-        return ` <span style="display:inline-block; background:#f1f3f4; color:#3c4043; border:1px solid #dadce0; padding:1px 8px; border-radius:4px; font-size:11px; font-weight:bold; margin-right:6px;">📣 منبع: ${String(attr.utm_source)}</span>`;
+        return ` <span style="display:inline-block; background:#f1f3f4; color:#3c4043; border:1px solid #dadce0; padding:1px 8px; border-radius:4px; font-size:11px; font-weight:bold; margin-right:6px;">📣 منبع: ${escapeHtml(attr.utm_source)}</span>`;
     }
     return '';
 }
@@ -413,7 +421,7 @@ async function init() {
                 if (isNonEmptyObject(data.attribution)) {
                     showWebsiteBanner(
                         '#eef5ff', '#3498db', '#1b4f72',
-                        `<strong>📌 اطلاعات مدیریتی سفارش:</strong> ${data.order_id ? `کد سفارش: <strong>${data.order_id}</strong>` : ''}${buildAttributionBadgeHtml(data.attribution)} <span style="font-size:11px; color:#555;">(فقط‌خواندنی — روی تصویر فاکتور مشتری چاپ نمی‌شود)</span>`
+                        `<strong>📌 اطلاعات مدیریتی سفارش:</strong> ${data.order_id ? `کد سفارش: <strong>${escapeHtml(data.order_id)}</strong>` : ''}${buildAttributionBadgeHtml(data.attribution)} <span style="font-size:11px; color:#555;">(فقط‌خواندنی — روی تصویر فاکتور مشتری چاپ نمی‌شود)</span>`
                     );
                 }
 
